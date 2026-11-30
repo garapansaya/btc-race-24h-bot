@@ -14,9 +14,13 @@
 //
 // Exits are unified: sell half at +1.0% from entry, sell everything at
 // +2.0%, on a 0.5% trailing stop from the best close since entry, on a
-// 1.2% hard stop, or after 90 minutes, whichever comes first. After an exit
-// the bot waits 20 minutes before it may enter again, so one choppy stretch
-// cannot trigger a string of losing re-entries.
+// 1.2% hard stop, or after 90 minutes, whichever comes first. The entry
+// price is the price the buy actually filled at (the next bar's open, read
+// from batch.fills), not the signal close: a buy decided on bar k fills at
+// bar k+1's open, moved by slippage and pool impact, so anchoring exits at
+// the signal close would measure gains from a price the bot never got.
+// After an exit the bot waits 20 minutes before it may enter again, so one
+// choppy stretch cannot trigger a string of losing re-entries.
 //
 // Sizing is impact-aware: never more than 60% of equity on a dip entry or
 // 100% on an ignition entry, and never more than 0.16% of the pool's latest
@@ -54,10 +58,11 @@ const COOLDOWN_BARS = 20; // minutes to wait after an exit before re-entering
 const WARMUP_BARS = 121; // closes needed before the first decision
 
 const closes: number[] = [];
-let entryPrice = 0; // close at which the current position was entered
+let entryPrice = 0; // price the current position actually filled at
 let bestSinceEntry = 0; // highest close since entry
 let entrySeq = 0; // seq of the batch that opened the position
 let soldHalf = false; // whether the +1% half sale already fired
+let pendingEntryFill = false; // a buy is out and its fill has not been seen yet
 let coolUntilSeq = -1; // no entries before this seq
 
 function closeAtBack(n: number): number {
@@ -65,7 +70,7 @@ function closeAtBack(n: number): number {
 }
 
 await runBars({
-  onBatch(state: BarsState, _batch: Batch): OrderInput[] {
+  onBatch(state: BarsState, batch: Batch): OrderInput[] {
     if (state.warmingUp) return [];
     const bar = state.latest.get(SYMBOL);
     if (bar === undefined) return [];
@@ -76,18 +81,38 @@ await runBars({
     const qty = pos === undefined ? 0n : pos.qty;
     const hasPosition = qty > 0n;
 
+    // Anchor the entry at the price the buy actually got. A buy decided on
+    // bar k fills at bar k+1's open, so the fill lands in this batch, with
+    // the position already showing in state. The bot sends no client_id, so
+    // match the fill by the one outstanding buy: at most one buy is ever
+    // pending, and only while a position was just opened. Until the fill
+    // arrives the signal close stays as a provisional anchor.
+    if (pendingEntryFill) {
+      for (const fill of batch.fills) {
+        if (fill.symbol !== SYMBOL || fill.side !== 'buy') continue;
+        pendingEntryFill = false;
+        if (fill.status === 'filled' && hasPosition) {
+          entryPrice = Number(fill.price) / PRICE_SCALE;
+          bestSinceEntry = entryPrice;
+        }
+        break;
+      }
+    }
+
     // Reconcile bookkeeping with the real account: if the position is gone
     // (a fill was rejected, or the window flattened it), forget the entry.
     if (!hasPosition) {
       entryPrice = 0;
       bestSinceEntry = 0;
       soldHalf = false;
+      pendingEntryFill = false;
     } else if (entryPrice === 0) {
       // A position exists but we never recorded its entry (should not
       // happen); anchor the exit rules at the current close.
       entryPrice = close;
       bestSinceEntry = close;
       entrySeq = state.seq;
+      pendingEntryFill = false;
     }
 
     if (closes.length < WARMUP_BARS) return [];
@@ -113,10 +138,13 @@ await runBars({
       if (sizeUsd < MIN_TRADE_USD) return [];
       const notional = BigInt(Math.floor(sizeUsd * MICRO));
       if (notional <= 0n) return [];
+      // Provisional anchor at the signal close; re-anchored from the fill
+      // price when the buy's fill arrives in the next batch.
       entryPrice = close;
       bestSinceEntry = close;
       entrySeq = state.seq;
       soldHalf = false;
+      pendingEntryFill = true;
       return [
         {
           side: 'buy',
